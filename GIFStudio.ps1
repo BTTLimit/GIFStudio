@@ -32,7 +32,7 @@ try {
   [void][Dpi.Api]::SetProcessDPIAware()
 } catch { }
 
-$script:Version = "1.1"
+$script:Version = "1.2"
 $script:Root = $PSScriptRoot
 if (-not $script:Root) { $script:Root = (Get-Location).Path }
 
@@ -101,22 +101,27 @@ $script:Syncing = $false
 function Get-MediaInfo([string]$path) {
   $ff = $script:FF
   if ($script:FP) {
-    $json = & $script:FP -v error -select_streams v:0 -show_entries "stream=width,height,avg_frame_rate:format=duration" -of json -- $path 2>$null
+    $json = & $script:FP -v error -select_streams v:0 -show_entries "stream=width,height,avg_frame_rate,r_frame_rate,nb_frames:format=duration" -of json -- $path 2>$null
     if ($LASTEXITCODE -eq 0 -and $json) {
       $o = $json | ConvertFrom-Json
       $st = $o.streams | Select-Object -First 1
       if ($st) {
-        $fps = 25.0
-        if ($st.avg_frame_rate -match '^(\d+)/(\d+)$' -and [double]$Matches[2] -gt 0) {
-          $fps = [double]$Matches[1] / [double]$Matches[2]
+        $fps = 0.0
+        foreach ($src in @($st.avg_frame_rate, $st.r_frame_rate)) {
+          if ($fps -le 0 -and $src -and ($src -match '^(\d+)/(\d+)$') -and [double]$Matches[2] -gt 0) {
+            $fps = [double]$Matches[1] / [double]$Matches[2]
+          }
         }
+        if ($fps -le 0) { $fps = 25.0 }
         $dur = 0.0
         if ($o.format.duration) { $dur = [double]$o.format.duration }
-        return [pscustomobject]@{ Width = [int]$st.width; Height = [int]$st.height; Fps = $fps; Duration = $dur }
+        $nf = 0
+        if ($st.nb_frames -and ("$($st.nb_frames)" -match '^\d+$')) { $nf = [int]$st.nb_frames }
+        return [pscustomobject]@{ Width = [int]$st.width; Height = [int]$st.height; Fps = $fps; Duration = $dur; Frames = $nf }
       }
     }
   }
-  # 回退：解析 ffmpeg -i 的 stderr（英文输出，稳定）
+  # 回退：解析 ffmpeg -i 的 stderr
   $txt = (& $ff -hide_banner -i $path 2>&1 | Out-String)
   $w = 0; $h = 0; $fps = 25.0; $dur = 0.0
   if ($txt -match 'Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)') {
@@ -126,12 +131,12 @@ function Get-MediaInfo([string]$path) {
     if ($line -match 'Stream #\d+:\d+.*?: Video:' -and $line -match '(\d{2,5})x(\d{2,5})') {
       $w = [int]$Matches[1]; $h = [int]$Matches[2]
       if ($line -match '([\d.]+) fps') { $fps = [double]$Matches[1] }
-      if ($line -match '([\d.]+) tbr' -and $fps -le 0) { $fps = [double]$Matches[1] }
+      if ($fps -le 0 -and $line -match '([\d.]+) tbr') { $fps = [double]$Matches[1] }
       break
     }
   }
   if ($w -le 0) { return $null }
-  return [pscustomobject]@{ Width = $w; Height = $h; Fps = $fps; Duration = $dur }
+  return [pscustomobject]@{ Width = $w; Height = $h; Fps = $fps; Duration = $dur; Frames = 0 }
 }
 
 function Clear-Cache {
@@ -141,25 +146,69 @@ function Clear-Cache {
   $script:Cache = @{}
 }
 
-function Get-FrameBitmap([int]$idx) {
-  if ($script:Prev.Count -eq 0) { return $null }
+# 当前播放窗口里如果已经有这一帧，直接用文件
+function Get-WindowFile([int]$idx) {
+  if (-not $script:Win) { return $null }
+  if ($idx -lt $script:Win.Start -or $idx -ge ($script:Win.Start + $script:Win.Count)) { return $null }
+  $f = Join-Path $script:Win.Dir ("w_{0:D5}.jpg" -f ($idx - $script:Win.Start))
+  if (Test-Path -LiteralPath $f) { return $f }
+  return $null
+}
+
+# 按需取帧：先查缓存，再查窗口，最后单帧 seek。长视频不再整片预解码。
+function Get-FrameBitmap([int]$idx, [switch]$NoThrottle) {
+  if ($script:Total -le 0) { return $null }
   if ($idx -lt 0) { $idx = 0 }
-  if ($idx -ge $script:Prev.Count) { $idx = $script:Prev.Count - 1 }
+  if ($idx -ge $script:Total) { $idx = $script:Total - 1 }
   if ($script:Cache.ContainsKey($idx)) { return $script:Cache[$idx] }
+
+  if (-not $NoThrottle -and $script:Cache.Count -gt 0 -and $script:SeekWatch -and $script:SeekWatch.ElapsedMilliseconds -lt 90) {
+    return $null   # 拖动太快，这一帧先不取，避免界面卡死
+  }
+  $script:SeekWatch = [Diagnostics.Stopwatch]::StartNew()
+
+  $file = Get-WindowFile $idx
+  if (-not $file) {
+    $file = Join-Path $script:TempDir ("s_{0:D6}.jpg" -f $idx)
+    if (-not (Test-Path -LiteralPath $file)) {
+      $t = $idx / $script:SrcFps
+      & $script:FF -hide_banner -loglevel error -y -ss ("{0:F4}" -f $t) -i $script:Src -frames:v 1 `
+        -vf ("scale={0}:{1}:flags=lanczos" -f $script:PrevW, $script:PrevH) -q:v 4 $file 2>$null
+    }
+    if (-not (Test-Path -LiteralPath $file)) { return $null }
+  }
+
   try {
-    $fs = New-Object IO.FileStream($script:Prev[$idx], [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+    $fs = New-Object IO.FileStream($file, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
     $tmp = [Drawing.Image]::FromStream($fs)
     $fs.Dispose()
-    # 关键：JPEG 解码后可能带 32bppArgb 且 alpha=0，直接 DrawImage 会整张透明
+    # JPEG 解码可能带 32bppArgb 且 alpha=0，直接 DrawImage 会整张透明
     $b = New-Object Drawing.Bitmap $tmp.Width, $tmp.Height, ([Drawing.Imaging.PixelFormat]::Format24bppRgb)
     $gg = [Drawing.Graphics]::FromImage($b)
     $gg.DrawImage($tmp, 0, 0, $tmp.Width, $tmp.Height)
     $gg.Dispose()
     $tmp.Dispose()
-    if ($script:Cache.Count -gt 160) { Clear-Cache }
+    if ($script:Cache.Count -gt 120) { Clear-Cache }
     $script:Cache[$idx] = $b
     return $b
   } catch { return $null }
+}
+
+# 从 start 开始解一小段到临时目录，播放时逐帧读文件
+function Start-Window([int]$start) {
+  if ($script:Total -le 0) { return }
+  if ($start -lt 0) { $start = 0 }
+  if ($start -ge $script:Total) { $start = [math]::Max(0, $script:Total - 1) }
+  if ($script:Win) { Remove-Item -LiteralPath $script:Win.Dir -Recurse -Force -ErrorAction SilentlyContinue }
+  $dir = Join-Path $script:TempDir ("win_" + [guid]::NewGuid().ToString('N'))
+  New-Item -ItemType Directory -Force -Path $dir | Out-Null
+  $count = [math]::Min($script:WinFrames, $script:Total - $start)
+  $t = $start / $script:SrcFps
+  & $script:FF -hide_banner -loglevel error -y -ss ("{0:F4}" -f $t) -i $script:Src -frames:v $count `
+    -vf ("fps={0},scale={1}:{2}:flags=lanczos" -f $script:SrcFps, $script:PrevW, $script:PrevH) `
+    -q:v 4 -start_number 0 (Join-Path $dir "w_%05d.jpg") 2>$null
+  $made = @(Get-ChildItem -LiteralPath $dir -Filter "w_*.jpg" -ErrorAction SilentlyContinue)
+  $script:Win = [pscustomobject]@{ Dir = $dir; Start = $start; Count = [math]::Max(1, $made.Count) }
 }
 
 function Load-Media([string]$path) {
@@ -168,7 +217,7 @@ function Load-Media([string]$path) {
   if (-not $info -or $info.Width -le 0) {
     [System.Windows.Forms.MessageBox]::Show("读不出这个文件的视频流：`n$path", "GIF Studio"); return
   }
-  $script:Status.Text = "正在解码预览…"
+  $script:Status.Text = "正在读取…"
   $script:Status.ForeColor = $C.Accent
   [System.Windows.Forms.Application]::DoEvents()
 
@@ -178,12 +227,14 @@ function Load-Media([string]$path) {
   }
   $script:TempDir = Join-Path ([IO.Path]::GetTempPath()) ("GIFStudio_" + [guid]::NewGuid().ToString('N'))
   New-Item -ItemType Directory -Force -Path $script:TempDir | Out-Null
+  $script:Win = $null
 
-  $srcDur = [math]::Max(0.1, $info.Duration)
   $srcFps = $info.Fps
   if ($srcFps -le 0 -or $srcFps -gt 240) { $srcFps = 25 }
-  $pfps = $srcFps
-  if ($srcFps * $srcDur -gt 3000) { $pfps = [math]::Max(4, [math]::Round(3000.0 / $srcDur, 3)) }
+  # 真帧数：优先用容器里的 nb_frames，没有就用 时长 × 帧率
+  $total = $info.Frames
+  if ($total -le 0) { $total = [int][math]::Round([math]::Max(0.1, $info.Duration) * $srcFps) }
+  if ($total -lt 1) { $total = 1 }
 
   $pw = [math]::Min(960, $info.Width)
   $pw = $pw - ($pw % 2)
@@ -191,43 +242,34 @@ function Load-Media([string]$path) {
   $ph = $ph - ($ph % 2)
   if ($ph -lt 2) { $ph = 2 }
 
-  $outPat = Join-Path $script:TempDir "p_%05d.jpg"
-  & $script:FF -hide_banner -loglevel error -y -i $path -vf "fps=$pfps,scale=${pw}:${ph}:flags=lanczos" -q:v 4 -start_number 0 $outPat 2>$null
-
-  $files = @(Get-ChildItem -LiteralPath $script:TempDir -Filter "p_*.jpg" -ErrorAction SilentlyContinue | Sort-Object Name | ForEach-Object { $_.FullName })
-  if ($files.Count -eq 0) {
-    $script:Status.Text = "解码失败"
-    $script:Status.ForeColor = $C.Warn
-    [System.Windows.Forms.MessageBox]::Show("解码失败，文件可能不受支持。", "GIF Studio")
-    return
-  }
-
   $script:Src = $path
   $script:Info = $info
-  $script:Prev = $files
+  $script:SrcFps = $srcFps
+  $script:Fps = $srcFps
   $script:PrevW = $pw
   $script:PrevH = $ph
-  $script:Fps = $pfps
-  $script:Total = $files.Count
+  $script:Total = $total
+  $script:WinFrames = [int][math]::Max(24, [math]::Min(240, [math]::Round($srcFps * 5)))
   $script:Cur = 0
   $script:InFrame = 0
-  $script:OutFrame = $files.Count - 1
+  $script:OutFrame = $total - 1
   $script:Crop = @{ X = 0; Y = 0; W = $info.Width; H = $info.Height }
 
   $script:Track.Minimum = 0
-  $script:Track.Maximum = [math]::Max(1, $script:Total - 1)
+  $script:Track.Maximum = [math]::Max(1, $total - 1)
   $script:Track.Value = 0
-  $script:Track.LargeChange = [math]::Max(1, [int]($script:Total / 20))
+  $script:Track.LargeChange = [math]::Max(1, [int]($total / 20))
   $script:Track.SmallChange = 1
 
+  Start-Window 0
   Set-CropUi
   Set-NumUi
-  Set-Cur 0
+  Set-Cur 0 -NoThrottle
   Update-Title
-  $script:Status.Text = ("就绪 · {0}x{1} · {2:N0}fps · {3:N2}s" -f $info.Width, $info.Height, $srcFps, $info.Duration)
+  $script:Status.Text = ("就绪 · {0}x{1} · {2:N2}fps · {3} 帧 · {4:N1}s" -f $info.Width, $info.Height, $srcFps, $total, $info.Duration)
   $script:Status.ForeColor = $C.Ok
 
-  # 命令行/自检用：-Crop "x,y,w,h"、-InFrameArg / -OutFrameArg
+  # 命令行/自检用
   if ($CropArg -and $CropArg -match '^\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*$') {
     $cx = [int]$Matches[1]; $cy = [int]$Matches[2]; $cw = [int]$Matches[3]; $chh = [int]$Matches[4]
     if ($cw -lt 2) { $cw = 2 }
@@ -240,7 +282,7 @@ function Load-Media([string]$path) {
   if ($InFrameArg -ge 0) { $script:InFrame = [math]::Min($InFrameArg, $script:Total - 1) }
   if ($OutFrameArg -ge 0) { $script:OutFrame = [math]::Min($OutFrameArg, $script:Total - 1) }
   if ($script:OutFrame -lt $script:InFrame) { $script:OutFrame = $script:InFrame }
-  if ($InFrameArg -ge 0 -or $OutFrameArg -ge 0) { Set-Cur $script:InFrame; Set-NumUi; $script:Preview.Invalidate() }
+  if ($InFrameArg -ge 0 -or $OutFrameArg -ge 0) { Set-Cur $script:InFrame -NoThrottle; Set-NumUi; $script:Preview.Invalidate() }
 }
 
 function Update-Title {
@@ -272,7 +314,7 @@ function Set-NumUi {
   $script:InOutBar.Invalidate()
 }
 
-function Set-Cur([int]$i) {
+function Set-Cur([int]$i, [switch]$NoThrottle) {
   if ($script:Total -le 0) { return }
   if ($i -lt 0) { $i = 0 }
   if ($i -ge $script:Total) { $i = $script:Total - 1 }
@@ -281,7 +323,8 @@ function Set-Cur([int]$i) {
   if ($script:Track.Value -ne $i) { $script:Track.Value = $i }
   $script:Syncing = $false
   $script:FrameLabel.Text = ("{0} / {1}" -f $i, ($script:Total - 1))
-  $script:Bmp = Get-FrameBitmap $i
+  $nb = Get-FrameBitmap $i -NoThrottle:$NoThrottle
+  if ($nb) { $script:Bmp = $nb }   # 取不到就保留上一帧，避免拖动时画面闪白
   $script:Preview.Invalidate()
 }
 
@@ -561,7 +604,7 @@ function Export-Gif([string]$forcePath) {
   } elseif ($script:ChkSameDir.Checked) {
     # 直接存到视频所在文件夹，自动避开重名
     $dir = Split-Path -Parent $script:Src
-    $base = [IO.Path]::GetFileNameWithoutExtension($script:Src)
+    $base = "输出"   # 命名规则：输出 + 格式后缀
     $out = Join-Path $dir ($base + ".gif")
     $n = 1
     while ((Test-Path -LiteralPath $out) -or (Test-Path -LiteralPath ([IO.Path]::ChangeExtension($out, ".webp")))) {
@@ -573,7 +616,7 @@ function Export-Gif([string]$forcePath) {
     $dlg = New-Object System.Windows.Forms.SaveFileDialog
     $dlg.Filter = "GIF 动图 (*.gif)|*.gif"
     $dlg.InitialDirectory = Split-Path -Parent $script:Src
-    $dlg.FileName = [IO.Path]::GetFileNameWithoutExtension($script:Src) + ".gif"
+    $dlg.FileName = "输出.gif"
     if ($dlg.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return }
     $out = $dlg.FileName
   }
@@ -654,7 +697,11 @@ $script:Player_Add_Tick = {
   if (-not $script:Playing) { return }
   $n = $script:Cur + 1
   if ($n -gt $script:OutFrame) { $n = $script:InFrame }
-  Set-Cur $n
+  # 下一帧不在已解码的窗口里就先补一段，避免逐帧 seek
+  if (-not ($script:Win -and $n -ge $script:Win.Start -and $n -lt ($script:Win.Start + $script:Win.Count))) {
+    Start-Window $n
+  }
+  Set-Cur $n -NoThrottle
 }
 
 function Toggle-Play {
@@ -672,6 +719,51 @@ function Toggle-Play {
     $script:Player.Stop()
   }
 }
+
+# ---------------- 设置持久化（写在程序目录，便携不碰注册表）----------------
+$script:IniPath = Join-Path $script:Root "GIFStudio.ini"
+
+function Load-Settings {
+  $h = @{}
+  if (-not (Test-Path -LiteralPath $script:IniPath)) { return $h }
+  try {
+    foreach ($line in [IO.File]::ReadAllLines($script:IniPath, [Text.Encoding]::UTF8)) {
+      if ($line -match '^\s*([^#;=\s][^=]*?)\s*=\s*(.*?)\s*$') { $h[$Matches[1]] = $Matches[2] }
+    }
+  } catch { }
+  return $h
+}
+
+function Save-Settings {
+  if (-not ($script:ChkWebp -and $script:ChkOpen -and $script:ChkSameDir)) { return }
+  try {
+    $pairs = [ordered]@{
+      webp       = $(if ($script:ChkWebp.Checked) { 1 } else { 0 })
+      openfolder = $(if ($script:ChkOpen.Checked) { 1 } else { 0 })
+      samedir    = $(if ($script:ChkSameDir.Checked) { 1 } else { 0 })
+      fps        = [int]$script:FpsBox.Value
+      colors     = [int]$script:Colors.Value
+      dither     = $script:Dither.Text
+      targetkb   = [int]$script:Target.Value
+    }
+    $out = @(("# GIF Studio " + $script:Version))
+    foreach ($k in $pairs.Keys) { $out = $out + ("{0}={1}" -f $k, $pairs[$k]) }
+    [IO.File]::WriteAllLines($script:IniPath, [string[]]$out, (New-Object Text.UTF8Encoding($false)))
+  } catch { }
+}
+
+function Apply-Settings {
+  $s = Load-Settings
+  if ($s.Count -eq 0) { return }
+  if ($s.ContainsKey("webp")) { $script:ChkWebp.Checked = ($s["webp"] -eq "1") }
+  if ($s.ContainsKey("openfolder")) { $script:ChkOpen.Checked = ($s["openfolder"] -eq "1") }
+  if ($s.ContainsKey("samedir")) { $script:ChkSameDir.Checked = ($s["samedir"] -eq "1") }
+  if ($s["fps"] -match '^\d+$') { $v = [int]$s["fps"]; if ($v -ge 0 -and $v -le 60) { $script:FpsBox.Value = $v } }
+  if ($s["colors"] -match '^\d+$') { $v = [int]$s["colors"]; if ($v -ge 2 -and $v -le 256) { $script:Colors.Value = $v } }
+  if ($s["targetkb"] -match '^\d+$') { $v = [int]$s["targetkb"]; if ($v -ge 0 -and $v -le 100000) { $script:Target.Value = $v } }
+  if ($s.ContainsKey("dither")) { $k = $script:Dither.Items.IndexOf($s["dither"]); if ($k -ge 0) { $script:Dither.SelectedIndex = $k } }
+}
+
 
 # ---------------- 界面 ----------------
 $form = New-Object System.Windows.Forms.Form
@@ -918,6 +1010,7 @@ $script:Track.TickStyle = "None"
 $script:Track.Minimum = 0
 $script:Track.Maximum = 1
 $script:Track.Add_ValueChanged({ if (-not $script:Syncing) { Set-Cur $script:Track.Value } })
+$script:Track.Add_MouseUp({ Set-Cur $script:Track.Value -NoThrottle })
 $bottom.Controls.Add($script:Track)
 
 $script:InOutBar = New-Object System.Windows.Forms.Panel
@@ -1085,6 +1178,7 @@ $form.Add_KeyDown({
 })
 
 $form.Add_FormClosing({
+  Save-Settings
   $script:Player.Stop()
   Clear-Cache
   if ($script:TempDir -and (Test-Path -LiteralPath $script:TempDir)) {
@@ -1092,6 +1186,8 @@ $form.Add_FormClosing({
   }
 })
 
+
+Apply-Settings
 # ---------------- 启动流程 ----------------
 if (-not $script:FF) {
   [System.Windows.Forms.MessageBox]::Show("找不到 ffmpeg。`n`n请把 ffmpeg.exe 放到本程序目录的 ffmpeg 子文件夹里，或让它出现在 PATH 中。", "GIF Studio")
