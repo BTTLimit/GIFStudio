@@ -32,7 +32,7 @@ try {
   [void][Dpi.Api]::SetProcessDPIAware()
 } catch { }
 
-$script:Version = "1.4"
+$script:Version = "1.5"
 $script:Root = $PSScriptRoot
 if (-not $script:Root) { $script:Root = (Get-Location).Path }
 
@@ -1050,7 +1050,7 @@ $script:ProgText = New-Label "" 14 $y 268 20 $C.Dim
 $right.Controls.Add($script:ProgText)
 $y += 26
 
-$hint = New-Label "← → 逐帧 · 空格 · I/O 入出点" 14 $y 272 44 $C.Dim
+$hint = New-Label "Alt+Z/C 逐帧   Alt+Q/E 设入出点`nAlt+A/D 跳入出点   空格 播放" 14 $y 272 52 $C.Dim
 $right.Controls.Add($hint)
 # 底部时间轴
 $bottom = New-Object System.Windows.Forms.Panel
@@ -1325,17 +1325,23 @@ $form.Add_DragDrop({
 })
 
 # 键盘
-$form.Add_KeyDown({
+$script:OnKeyDown = {
   param($s, $e)
   if (-not $script:Src) { return }
-  switch ($e.KeyCode) {
-    "Left" { Set-Cur ([math]::Max(0, $script:Cur - 1)); $e.Handled = $true }
-    "Right" { Set-Cur ([math]::Min($script:Total - 1, $script:Cur + 1)); $e.Handled = $true }
-    "Space" { Toggle-Play; $e.Handled = $true }
-    "I" { $script:InFrame = $script:Cur; if ($script:OutFrame -lt $script:InFrame) { $script:OutFrame = $script:InFrame }; Set-NumUi }
-    "O" { $script:OutFrame = $script:Cur; if ($script:InFrame -gt $script:OutFrame) { $script:InFrame = $script:OutFrame }; Set-NumUi }
+  if ($e.Alt) {
+    switch ($e.KeyCode) {
+      "Q" { $script:InFrame = $script:Cur; if ($script:OutFrame -lt $script:InFrame) { $script:OutFrame = $script:InFrame }; Set-NumUi; $e.Handled = $true; $e.SuppressKeyPress = $true }
+      "E" { $script:OutFrame = $script:Cur; if ($script:InFrame -gt $script:OutFrame) { $script:InFrame = $script:OutFrame }; Set-NumUi; $e.Handled = $true; $e.SuppressKeyPress = $true }
+      "A" { Set-Cur $script:InFrame -NoThrottle; $e.Handled = $true; $e.SuppressKeyPress = $true }
+      "D" { Set-Cur $script:OutFrame -NoThrottle; $e.Handled = $true; $e.SuppressKeyPress = $true }
+      "Z" { Set-Cur ([math]::Max(0, $script:Cur - 1)); $e.Handled = $true; $e.SuppressKeyPress = $true }
+      "C" { Set-Cur ([math]::Min($script:Total - 1, $script:Cur + 1)); $e.Handled = $true; $e.SuppressKeyPress = $true }
+    }
+    return
   }
-})
+  if ($e.KeyCode -eq "Space") { Toggle-Play; $e.Handled = $true; $e.SuppressKeyPress = $true }
+}
+$form.Add_KeyDown($script:OnKeyDown)
 
 $form.Add_FormClosing({
   Save-Settings
@@ -1447,6 +1453,21 @@ if ($SelfTest) {
   & $script:Preview_Add_MouseUp $null (Ev ($mx - 30) ($my + 15) "up")
   "after move: {0},{1} {2}x{3}" -f $script:Crop.X, $script:Crop.Y, $script:Crop.W, $script:Crop.H
   "numfields: {0},{1},{2},{3}" -f $script:Nx.Value, $script:Ny.Value, $script:Nw.Value, $script:Nh.Value
+  # 模拟快捷键
+  function K([string]$name) { return (New-Object System.Windows.Forms.KeyEventArgs ([System.Windows.Forms.Keys]$name -bor [System.Windows.Forms.Keys]::Alt)) }
+  Set-Cur 30 -NoThrottle
+  & $script:OnKeyDown $form (K "Q")   # 设入点
+  Set-Cur 60 -NoThrottle
+  & $script:OnKeyDown $form (K "E")   # 设出点
+  "keys: 入={0} 出={1} 当前={2}" -f $script:InFrame, $script:OutFrame, $script:Cur
+  & $script:OnKeyDown $form (K "A")   # 跳到入点
+  "keys: 跳入点后 当前={0}" -f $script:Cur
+  & $script:OnKeyDown $form (K "D")   # 跳到出点
+  "keys: 跳出点后 当前={0}" -f $script:Cur
+  & $script:OnKeyDown $form (K "Z")   # 退一帧
+  "keys: Alt+Z 后 当前={0}" -f $script:Cur
+  & $script:OnKeyDown $form (K "C")   # 进一帧
+  "keys: Alt+C 后 当前={0}" -f $script:Cur
   if ($env:GS_TEST_SAMEDIR) {
     $script:ChkSameDir.Checked = $true
     Export-Gif
