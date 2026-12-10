@@ -32,7 +32,7 @@ try {
   [void][Dpi.Api]::SetProcessDPIAware()
 } catch { }
 
-$script:Version = "1.0"
+$script:Version = "1.1"
 $script:Root = $PSScriptRoot
 if (-not $script:Root) { $script:Root = (Get-Location).Path }
 
@@ -966,9 +966,16 @@ $script:Player.Add_Tick($script:Player_Add_Tick)
 
 # ---- 高 DPI：字体随 DPI 变大，但控件尺寸是死的，所以要按比例放大所有控件的尺寸 ----
 $script:U = 1.0
+# 注意：.NET Framework 的 Form.DeviceDpi 在窗口收到 DPI 变化消息前一直返回 96，不能用来算缩放。
+# 改用桌面 DC 的实际 DPI（DPI 感知进程拿到的是真实值，比如 150% 缩放时是 144）。
 try {
-  if ($form.DeviceDpi -gt 0) { $script:U = [double]$form.DeviceDpi / 96.0 }
+  $g0 = [Drawing.Graphics]::FromHwnd([IntPtr]::Zero)
+  if ($g0 -and $g0.DpiX -gt 0) { $script:U = [double]$g0.DpiX / 96.0 }
+  if ($g0) { $g0.Dispose() }
 } catch { }
+if ($script:U -le 1.0) {
+  try { if ($form.DeviceDpi -gt 96) { $script:U = [double]$form.DeviceDpi / 96.0 } } catch { }
+}
 if ($script:U -gt 4) { $script:U = 4.0 }
 
 function Scale-Ui([System.Windows.Forms.Control]$root, [double]$f) {
@@ -1012,6 +1019,8 @@ function Update-Layout {
   $topH = U 50
   $rightW = U 300
   $bottomH = U 112
+  if ($bottomH -gt [int]($H / 3)) { $bottomH = [int]($H / 3) }
+  if ($bottomH -lt (U 78)) { $bottomH = U 78 }
 
   $top.Width = $W
   $right.Location = New-Object Drawing.Point ($W - $rightW), $topH
@@ -1021,19 +1030,20 @@ function Update-Layout {
   $bottom.Location = New-Object Drawing.Point 0, ($H - $bottomH)
   $bottom.Size = New-Object Drawing.Size ($W - $rightW), $bottomH
   $script:Preview.Location = New-Object Drawing.Point 0, $topH
-  $script:Preview.Size = New-Object Drawing.Size ($W - $rightW), ($H - $topH - $bottomH)
+  $script:Preview.Size = New-Object Drawing.Size ($W - $rightW), ([math]::Max(60, $H - $topH - $bottomH))
 
-  $script:Track.Location = New-Object Drawing.Point (U 14), (U 0)
-  $script:Track.Size = New-Object Drawing.Size ([math]::Max(60, $bottom.Width - (U 34))), (U 38)
-  $script:InOutBar.Location = New-Object Drawing.Point (U 20), (U 40)
-  $script:InOutBar.Size = New-Object Drawing.Size ([math]::Max(40, $bottom.Width - (U 46))), (U 12)
-  $script:FrameLabel.Location = New-Object Drawing.Point (U 20), (U 58)
+  # 底栏内部从下往上排：帧号行永远贴住面板底部，不会被窗口下沿切掉
+  $script:FrameLabel.Location = New-Object Drawing.Point (U 20), ($bottomH - (U 34))
   $script:FrameLabel.Size = New-Object Drawing.Size (U 130), (U 24)
-  $script:InLabel.Location = New-Object Drawing.Point (U 150), (U 58)
+  $script:InLabel.Location = New-Object Drawing.Point (U 150), ($bottomH - (U 34))
   $script:InLabel.Size = New-Object Drawing.Size ([math]::Max(80, $bottom.Width - (U 170))), (U 24)
+  $script:InOutBar.Location = New-Object Drawing.Point (U 20), ($bottomH - (U 60))
+  $script:InOutBar.Size = New-Object Drawing.Size ([math]::Max(40, $bottom.Width - (U 46))), (U 10)
+  $script:Track.Location = New-Object Drawing.Point (U 14), (U 0)
+  $script:Track.Size = New-Object Drawing.Size ([math]::Max(60, $bottom.Width - (U 34))), ([math]::Max((U 24), $bottomH - (U 62)))
 }
 
-# 窗口真正显示之后再夹一次：显示前的尺寸可能被 DPI 变化重新覆盖
+# 窗口真正显示之后：按实际尺寸再夹一次，然后重新排版
 $form.Add_Shown({
   $wa2 = [System.Windows.Forms.Screen]::FromControl($form).WorkingArea
   $nw = [math]::Min($form.Width, $wa2.Width - 8)
