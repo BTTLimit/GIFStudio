@@ -32,7 +32,7 @@ try {
   [void][Dpi.Api]::SetProcessDPIAware()
 } catch { }
 
-$script:Version = "1.3"
+$script:Version = "1.4"
 $script:Root = $PSScriptRoot
 if (-not $script:Root) { $script:Root = (Get-Location).Path }
 
@@ -95,6 +95,7 @@ $script:CropSrc = $null     # 正在拖动谁
 $script:DragFrom = $null
 $script:DragRect = $null
 $script:OutSpeed = 1.0
+$script:SpeedSync = $false
 $script:Playing = $false
 $script:Syncing = $false
 
@@ -755,7 +756,7 @@ function Save-Settings {
       colors     = [int]$script:Colors.Value
       dither     = $script:Dither.Text
       targetkb   = [int]$script:Target.Value
-      speed      = [int]$script:SpeedBar.Value
+      speed      = [int][math]::Round([double]$script:SpeedNum.Value * 100)
     }
     $out = @(("# GIF Studio " + $script:Version))
     foreach ($k in $pairs.Keys) { $out = $out + ("{0}={1}" -f $k, $pairs[$k]) }
@@ -773,7 +774,7 @@ function Apply-Settings {
   if ($s["colors"] -match '^\d+$') { $v = [int]$s["colors"]; if ($v -ge 2 -and $v -le 256) { $script:Colors.Value = $v } }
   if ($s["targetkb"] -match '^\d+$') { $v = [int]$s["targetkb"]; if ($v -ge 0 -and $v -le 100000) { $script:Target.Value = $v } }
   if ($s.ContainsKey("dither")) { $k = $script:Dither.Items.IndexOf($s["dither"]); if ($k -ge 0) { $script:Dither.SelectedIndex = $k } }
-  if ($s["speed"] -match '^\d+$') { $v = [int]$s["speed"]; if ($v -ge 25 -and $v -le 300) { $script:SpeedBar.Value = $v } }
+  if ($s["speed"] -match '^\d+$') { $v = [int]$s["speed"]; if ($v -ge 25 -and $v -le 300) { $script:SpeedNum.Value = [decimal]($v / 100.0) } }
 }
 
 
@@ -958,8 +959,29 @@ New-Row "抖动" $y $script:Dither; $y += 30
 $script:Target = New-Object System.Windows.Forms.NumericUpDown
 $script:Target.Maximum = 100000; $script:Target.Minimum = 0; $script:Target.Value = 2048; $script:Target.Increment = 256
 New-Row "目标 KB" $y $script:Target; $y += 30
-$lblSpeed = New-Label "速度 1.00×" 14 ($y + 5) 88 20 $C.Dim
-$right.Controls.Add($lblSpeed)
+$right.Controls.Add((New-Label "速度" 14 ($y + 5) 44 20 $C.Dim))
+
+$script:SpeedNum = New-Object System.Windows.Forms.NumericUpDown
+$script:SpeedNum.Location = New-Object Drawing.Point 58, $y
+$script:SpeedNum.Size = New-Object Drawing.Size 64, 24
+$script:SpeedNum.BorderStyle = "FixedSingle"
+$script:SpeedNum.BackColor = $C.Btn
+$script:SpeedNum.ForeColor = $C.Text
+$script:SpeedNum.DecimalPlaces = 2
+$script:SpeedNum.Increment = 0.05
+$script:SpeedNum.Minimum = 0.25
+$script:SpeedNum.Maximum = 3.00
+$script:SpeedNum.Value = 1.00
+$script:SpeedNum.Add_ValueChanged({
+  if ($script:SpeedSync) { return }
+  $script:SpeedSync = $true
+  $script:SpeedBar.Value = [int][math]::Round([double]$script:SpeedNum.Value * 100)
+  $script:SpeedSync = $false
+  Set-Speed
+})
+$script:SpeedNum.Add_KeyUp({ param($s2, $e2) if ($e2.KeyCode -eq "Enter") { Set-Speed } })
+$right.Controls.Add($script:SpeedNum)
+
 $script:SpeedBar = New-Object System.Windows.Forms.TrackBar
 $script:SpeedBar.Minimum = 25
 $script:SpeedBar.Maximum = 300
@@ -967,17 +989,17 @@ $script:SpeedBar.Value = 100
 $script:SpeedBar.TickStyle = "None"
 $script:SpeedBar.SmallChange = 5
 $script:SpeedBar.LargeChange = 25
-$script:SpeedBar.Location = New-Object Drawing.Point 106, ($y - 3)
-$script:SpeedBar.Size = New-Object Drawing.Size 178, 30
+$script:SpeedBar.Location = New-Object Drawing.Point 126, ($y - 3)
+$script:SpeedBar.Size = New-Object Drawing.Size 160, 30
 $script:SpeedBar.Add_ValueChanged({
-  if ($script:Syncing) { return }
-  $script:OutSpeed = $script:SpeedBar.Value / 100.0
-  $lblSpeed.Text = ("速度 {0:0.00}×" -f $script:OutSpeed)
-  if ($script:Player -and $script:Playing) { $script:Player.Interval = (Get-PlayInterval) }
-  Set-NumUi
+  if ($script:SpeedSync) { return }
+  $script:SpeedSync = $true
+  $script:SpeedNum.Value = [decimal]([math]::Round($script:SpeedBar.Value / 100.0, 2))
+  $script:SpeedSync = $false
+  Set-Speed
 })
 $right.Controls.Add($script:SpeedBar)
-$y += 32
+$y += 34
 
 
 
@@ -1223,6 +1245,15 @@ function Set-WebpTiming([string]$path, [double]$frameRate, [double]$speed) {
   }
   [IO.File]::WriteAllBytes($path, $b)
   return $offs.Count
+}
+
+function Set-Speed {
+  $v = [double]$script:SpeedNum.Value
+  if ($v -lt 0.25) { $v = 0.25 }
+  if ($v -gt 3.0) { $v = 3.0 }
+  $script:OutSpeed = $v
+  if ($script:Player -and $script:Playing) { $script:Player.Interval = (Get-PlayInterval) }
+  Set-NumUi
 }
 
 function Get-PlayInterval {
