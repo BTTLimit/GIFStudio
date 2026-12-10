@@ -32,7 +32,7 @@ try {
   [void][Dpi.Api]::SetProcessDPIAware()
 } catch { }
 
-$script:Version = "1.2"
+$script:Version = "1.3"
 $script:Root = $PSScriptRoot
 if (-not $script:Root) { $script:Root = (Get-Location).Path }
 
@@ -94,6 +94,7 @@ $script:Cache = @{}
 $script:CropSrc = $null     # 正在拖动谁
 $script:DragFrom = $null
 $script:DragRect = $null
+$script:OutSpeed = 1.0
 $script:Playing = $false
 $script:Syncing = $false
 
@@ -310,7 +311,10 @@ function Set-NumUi {
   $script:CropInfo.Text = ("裁剪 {0}×{1}   @{2},{3}" -f $script:Crop.W, $script:Crop.H, $script:Crop.X, $script:Crop.Y)
   $script:Ow.Maximum = [math]::Max(2, $script:Crop.W)
   if ($script:Ow.Value -le 0 -or $script:Ow.Value -gt $script:Crop.W) { $script:Ow.Value = [decimal]($script:Crop.W - ($script:Crop.W % 2)) }
-  $script:InLabel.Text = ("入 {0}   出 {1}   共 {2} 帧 / {3:N2}s" -f $script:InFrame, $script:OutFrame, ($script:OutFrame - $script:InFrame + 1), (($script:OutFrame - $script:InFrame + 1) / $script:Fps))
+  $spanSec = ($script:OutFrame - $script:InFrame + 1) / [math]::Max(0.001, $script:Fps)
+  $outSec = $spanSec / [math]::Max(0.01, $script:OutSpeed)
+  $script:InLabel.Text = ("入 {0}   出 {1}   共 {2} 帧 / {3:N2}s" -f $script:InFrame, $script:OutFrame, ($script:OutFrame - $script:InFrame + 1), $spanSec)
+  if ([math]::Abs($script:OutSpeed - 1.0) -gt 0.001) { $script:InLabel.Text += ("  · 输出 {0:N2}s" -f $outSec) }
   $script:InOutBar.Invalidate()
 }
 
@@ -544,6 +548,7 @@ function New-Params {
     Fps   = $ofps
     Colors = [int]$script:Colors.Value
     Dither = $script:Dither.Text
+    Speed  = [double]$script:OutSpeed
   }
 }
 
@@ -559,7 +564,8 @@ function Set-Progress([double]$pct, [string]$text) {
 
 function Invoke-Encode([string]$outPath, [string]$srcPath, $p, [double]$t0, [double]$dur, [string]$palPath, [double]$pctFrom = 0, [double]$pctTo = 100) {
   $crop = "crop={0}:{1}:{2}:{3}" -f $p.CropW, $p.CropH, $p.CropX, $p.CropY
-  $shape = "{0},fps={1},scale={2}:-2:flags=lanczos" -f $crop, $p.Fps, $p.OutW
+  $shape = "{0},fps={1},scale={2}:-2:flags=lanczos" -f $crop, (Inv $p.Fps), $p.OutW
+
   $common = @("-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1", "-y")
   if ($t0 -gt 0) { $common += @("-ss", ("{0:F3}" -f $t0)) }
   $common += @("-t", ("{0:F3}" -f $dur))
@@ -671,19 +677,25 @@ function Export-Gif([string]$forcePath) {
     $webp = [IO.Path]::ChangeExtension($out, ".webp")
     $pp = $p.PSObject.Copy(); $pp.OutW = $tryW
     $crop = "crop={0}:{1}:{2}:{3}" -f $p.CropW, $p.CropH, $p.CropX, $p.CropY
-    $shape = "{0},fps={1},scale={2}:-2:flags=lanczos" -f $crop, $p.Fps, $pp.OutW
+    $shape = "{0},fps={1},scale={2}:-2:flags=lanczos" -f $crop, (Inv $p.Fps), $pp.OutW
+
     $a = @("-hide_banner", "-loglevel", "error", "-y")
     if ($t0 -gt 0) { $a += @("-ss", ("{0:F3}" -f $t0)) }
     $a += @("-t", ("{0:F3}" -f $dur), "-i", $script:Src, "-vf", $shape, "-c:v", "libwebp_anim", "-lossless", "0", "-q:v", "75", "-loop", "0", $webp)
     & $script:FF @a 2>$null | Out-Null
+    if (Test-Path -LiteralPath $webp) { Set-WebpTiming $webp $p.Fps $p.Speed | Out-Null }
   }
 
   if ($finalTmp) { Move-Item -LiteralPath $finalTmp -Destination $out -Force }
+  # 按速度改写每帧延时（GIF 厘秒 / WebP 毫秒）
+  if (Test-Path -LiteralPath $out) { Set-GifTiming $out $p.Fps $p.Speed | Out-Null }
   $sw.Stop()
   $kb = [math]::Round((Get-Item -LiteralPath $out).Length / 1KB, 1)
   $note = ""
   if ($target -gt 0 -and $kb -gt $target) { $note = " · 未达 {0} KB 目标" -f $target }
-  $script:Status.Text = ("完成 · GIF {0} KB · {1}px · {2:N1}s" -f $kb, $tryW, $sw.Elapsed.TotalSeconds)
+  $delayCs = 100.0 / ([math]::Max(1, $p.Fps) * [math]::Max(0.01, $p.Speed))
+  if ($delayCs -lt 2) { $note += (" · 每帧 {0:N0}ms，浏览器可能按 100ms 播放" -f ($delayCs * 10)) }
+  $script:Status.Text = ("完成 · GIF {0} KB · {1}px · {2:N2}s" -f $kb, $tryW, ($dur / [math]::Max(0.01, $p.Speed)))
   $script:Status.ForeColor = $C.Ok
   Set-Progress 100 ("完成 · {0} KB{1}" -f $kb, $note)
   $script:BtnGo.Enabled = $true
@@ -709,9 +721,7 @@ function Toggle-Play {
   $script:Playing = -not $script:Playing
   if ($script:Playing) {
     $script:BtnPlay.Text = "暂停"
-    $iv = [int](1000.0 / [math]::Max(1, $script:Fps))
-    if ($iv -lt 15) { $iv = 15 }
-    $script:Player.Interval = $iv
+    $script:Player.Interval = (Get-PlayInterval)
     if ($script:Cur -ge $script:OutFrame -or $script:Cur -lt $script:InFrame) { Set-Cur $script:InFrame }
     $script:Player.Start()
   } else {
@@ -745,6 +755,7 @@ function Save-Settings {
       colors     = [int]$script:Colors.Value
       dither     = $script:Dither.Text
       targetkb   = [int]$script:Target.Value
+      speed      = [int]$script:SpeedBar.Value
     }
     $out = @(("# GIF Studio " + $script:Version))
     foreach ($k in $pairs.Keys) { $out = $out + ("{0}={1}" -f $k, $pairs[$k]) }
@@ -762,6 +773,7 @@ function Apply-Settings {
   if ($s["colors"] -match '^\d+$') { $v = [int]$s["colors"]; if ($v -ge 2 -and $v -le 256) { $script:Colors.Value = $v } }
   if ($s["targetkb"] -match '^\d+$') { $v = [int]$s["targetkb"]; if ($v -ge 0 -and $v -le 100000) { $script:Target.Value = $v } }
   if ($s.ContainsKey("dither")) { $k = $script:Dither.Items.IndexOf($s["dither"]); if ($k -ge 0) { $script:Dither.SelectedIndex = $k } }
+  if ($s["speed"] -match '^\d+$') { $v = [int]$s["speed"]; if ($v -ge 25 -and $v -le 300) { $script:SpeedBar.Value = $v } }
 }
 
 
@@ -946,6 +958,28 @@ New-Row "抖动" $y $script:Dither; $y += 30
 $script:Target = New-Object System.Windows.Forms.NumericUpDown
 $script:Target.Maximum = 100000; $script:Target.Minimum = 0; $script:Target.Value = 2048; $script:Target.Increment = 256
 New-Row "目标 KB" $y $script:Target; $y += 30
+$lblSpeed = New-Label "速度 1.00×" 14 ($y + 5) 88 20 $C.Dim
+$right.Controls.Add($lblSpeed)
+$script:SpeedBar = New-Object System.Windows.Forms.TrackBar
+$script:SpeedBar.Minimum = 25
+$script:SpeedBar.Maximum = 300
+$script:SpeedBar.Value = 100
+$script:SpeedBar.TickStyle = "None"
+$script:SpeedBar.SmallChange = 5
+$script:SpeedBar.LargeChange = 25
+$script:SpeedBar.Location = New-Object Drawing.Point 106, ($y - 3)
+$script:SpeedBar.Size = New-Object Drawing.Size 178, 30
+$script:SpeedBar.Add_ValueChanged({
+  if ($script:Syncing) { return }
+  $script:OutSpeed = $script:SpeedBar.Value / 100.0
+  $lblSpeed.Text = ("速度 {0:0.00}×" -f $script:OutSpeed)
+  if ($script:Player -and $script:Playing) { $script:Player.Interval = (Get-PlayInterval) }
+  Set-NumUi
+})
+$right.Controls.Add($script:SpeedBar)
+$y += 32
+
+
 
 $script:ChkWebp = New-Object System.Windows.Forms.CheckBox
 $script:ChkWebp.Text = "同时生成 WebP"; $script:ChkWebp.Checked = $true
@@ -1105,6 +1139,101 @@ $form.StartPosition = "Manual"
 $form.Location = New-Object Drawing.Point ([int]($wa.X + ($wa.Width - $form.Width) / 2)), ([int]($wa.Y + ($wa.Height - $form.Height) / 2))
 
 function U([double]$v) { return [int][math]::Round($v * $script:U) }
+
+# ffmpeg 的小数必须是点号，不能受系统区域设置影响
+function Inv([double]$v) { return ([double]$v).ToString([Globalization.CultureInfo]::InvariantCulture) }
+
+# ---- 播放速度：直接改写文件里的每帧延时（GIF 是厘秒，WebP 是毫秒）----
+# 不用 setpts 是因为 GIF 编码器的时间基只有 1/100 秒，缩放时间戳会产生抖动和丢帧。
+function Get-GifDelayOffsets([byte[]]$b) {
+  $offs = New-Object 'System.Collections.Generic.List[int]'
+  if ($b.Length -lt 13) { return , $offs }
+  $flags = $b[10]
+  $i = 13
+  if ($flags -band 0x80) { $i += [int](3 * [math]::Pow(2, ($flags -band 7) + 1)) }
+  while ($i -lt $b.Length) {
+    $blk = $b[$i]
+    if ($blk -eq 0x3B) { break }
+    elseif ($blk -eq 0x21) {
+      if ($i + 1 -ge $b.Length) { break }
+      if ($b[$i + 1] -eq 0xF9) { $offs.Add($i + 4) }
+      $i += 2
+      while ($i -lt $b.Length -and $b[$i] -ne 0) { $i += $b[$i] + 1 }
+      $i += 1
+    }
+    elseif ($blk -eq 0x2C) {
+      if ($i + 10 -ge $b.Length) { break }
+      $iflags = $b[$i + 9]
+      $i += 10
+      if ($iflags -band 0x80) { $i += [int](3 * [math]::Pow(2, ($iflags -band 7) + 1)) }
+      $i += 1
+      while ($i -lt $b.Length -and $b[$i] -ne 0) { $i += $b[$i] + 1 }
+      $i += 1
+    }
+    else { break }
+  }
+  return , $offs
+}
+
+function Set-GifTiming([string]$path, [double]$frameRate, [double]$speed) {
+  if ($speed -le 0) { $speed = 1 }
+  $b = [IO.File]::ReadAllBytes($path)
+  $offs = Get-GifDelayOffsets $b
+  if ($offs.Count -eq 0) { return 0 }
+  $exact = 100.0 / ($frameRate * $speed)
+  $acc = 0.0
+  foreach ($o in $offs) {
+    $acc += $exact
+    $d = [int][math]::Round($acc)
+    $acc -= $d
+    if ($d -lt 0) { $d = 0 }
+    if ($d -gt 65535) { $d = 65535 }
+    $b[$o] = [byte]($d -band 0xFF)
+    $b[$o + 1] = [byte](($d -shr 8) -band 0xFF)
+  }
+  [IO.File]::WriteAllBytes($path, $b)
+  return $offs.Count
+}
+
+function Set-WebpTiming([string]$path, [double]$frameRate, [double]$speed) {
+  if ($speed -le 0) { $speed = 1 }
+  $b = [IO.File]::ReadAllBytes($path)
+  if ($b.Length -lt 12) { return 0 }
+  $offs = New-Object 'System.Collections.Generic.List[int]'
+  $i = 12
+  while ($i + 8 -le $b.Length) {
+    $tag = [Text.Encoding]::ASCII.GetString($b, $i, 4)
+    $size = [BitConverter]::ToUInt32($b, $i + 4)
+    if ($tag -eq "ANMF") { $offs.Add($i + 8 + 12) }
+    $i += 8 + $size
+    if (($size % 2) -eq 1) { $i += 1 }
+  }
+  if ($offs.Count -eq 0) { return 0 }
+  $exact = 1000.0 / ($frameRate * $speed)
+  $acc = 0.0
+  foreach ($o in $offs) {
+    $acc += $exact
+    $d = [int][math]::Round($acc)
+    $acc -= $d
+    if ($d -lt 0) { $d = 0 }
+    if ($d -gt 16777215) { $d = 16777215 }
+    $b[$o] = [byte]($d -band 0xFF)
+    $b[$o + 1] = [byte](($d -shr 8) -band 0xFF)
+    $b[$o + 2] = [byte](($d -shr 16) -band 0xFF)
+  }
+  [IO.File]::WriteAllBytes($path, $b)
+  return $offs.Count
+}
+
+function Get-PlayInterval {
+  $fps = [math]::Max(1.0, $script:Fps)
+  $sp = $script:OutSpeed
+  if ($sp -le 0) { $sp = 1 }
+  $iv = [int](1000.0 / ($fps * $sp))
+  if ($iv -lt 15) { $iv = 15 }
+  if ($iv -gt 2000) { $iv = 2000 }
+  return $iv
+}
 
 function Update-Layout {
   $W = $form.ClientSize.Width
