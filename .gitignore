@@ -1,0 +1,15 @@
+# 便携包里的二进制（体积太大，走 Release）
+ffmpeg/
+fonts/
+
+# 运行产物
+*.ini
+GIFStudio.ini
+输出.gif
+输出.webp
+*.log
+
+# 系统垃圾
+Thumbs.db
+desktop.ini
+.DS_Store
