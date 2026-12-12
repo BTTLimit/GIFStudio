@@ -1,5 +1,30 @@
 # GIF Studio
 
+Windows 便携版动图剪辑器：预览 / 逐帧选点 / 框选裁剪 / 两遍调色板导出 GIF，双击就能用。
+
+## 功能
+
+- 逐帧定位与播放，长片按 5 秒一段预解码，拖动不卡
+- 预览上拖框裁剪，八个控制点可拉边、中间可整体挪
+- 两遍调色板导出，超过目标体积自动缩宽度重来
+- 速度 0.25×～3×，直接改写每帧延时，总时长精确
+- 参数记忆写在程序目录 `GIFStudio.ini`，不写注册表
+- 随包携带 ffmpeg 与界面字体
+
+## 安装
+
+- 从 [Releases](https://github.com/BTTLimit/GIFStudio/releases) 下载 `GIFStudio-portable-v*.zip`（约 92 MB，自带 ffmpeg 和字体），解压到任意位置。
+- 自己跑源码也一样：把 `ffmpeg.exe` 放进 `ffmpeg\` 子目录即可（没有就走 PATH 里的 ffmpeg）。
+
+## 使用
+
+- 双击 `GIF Studio.vbs`（无控制台）或 `启动.bat`（有控制台，出错好排查）。
+- 打开视频 → 时间轴找画面 → 预览上拖框裁剪 → `I` / `O` 设入出点 → 点「导出 GIF」。
+- 快捷键：`Alt+Z` / `Alt+C` 逐帧前后，`Alt+Q` / `Alt+E` 设入点/出点，`空格` 播放。
+
+<details>
+<summary>详细说明（原有内容）</summary>
+
 便携版动图剪辑器：预览 / 逐帧选点 / 框选裁剪 / 两遍调色板导出 GIF，Windows 上双击就能用。
 
 ![界面预览](预览.png)
@@ -56,3 +81,5 @@ v1.5 起全部改成 Alt 组合，避免和输入框抢方向键。
 ## 许可
 
 [MIT](LICENSE)
+
+</details>
